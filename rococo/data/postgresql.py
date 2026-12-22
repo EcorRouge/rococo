@@ -136,24 +136,37 @@ class PostgreSQLAdapter(DbAdapter):
             return None
 
     def run_transaction(self, queries_list):
-        """Executes a list of queries in a single transaction against the database."""
+        """Executes a list of queries in a single transaction against the database.
 
-        for query in queries_list:
-            if type(query) is tuple:
-                query, values = query
-            else:
-                values = ()
-
-            transformed_values = []
-            for value in values:
-                if isinstance(value, dict):
-                    # Convert dict to JSON string
-                    transformed_values.append(json.dumps(value))
+        If any query fails, the whole transaction is rolled back and the error is re-raised.
+        """
+        try:
+            for query in queries_list:
+                if type(query) is tuple:
+                    query, values = query
                 else:
-                    transformed_values.append(value)
+                    values = ()
 
-            self._cursor.execute(query, transformed_values)
-        self._connection.commit()
+                transformed_values = []
+                for value in values:
+                    if isinstance(value, dict):
+                        # Convert dict to JSON string
+                        transformed_values.append(json.dumps(value))
+                    else:
+                        transformed_values.append(value)
+
+                self._cursor.execute(query, transformed_values)
+            self._connection.commit()
+        except Exception:
+            self._rollback()
+            raise
+
+    def _rollback(self):
+        """Rolls back the current transaction without masking the error that caused it."""
+        try:
+            self._connection.rollback()
+        except Exception:  # e.g. the connection was lost
+            logging.exception("Failed to roll back transaction")
 
     def parse_db_response(self, response: List[Dict[str, Any]]) -> Union[Dict[str, Any], List[Dict[str, Any]]]:
         """

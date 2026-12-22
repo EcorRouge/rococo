@@ -109,14 +109,28 @@ class MySqlAdapter(DbAdapter):
         return self._call_cursor('fetchall')
 
     def run_transaction(self, queries_list):
-        """Executes a list of queries in a single transaction against the database."""
-        for query in queries_list:
-            if type(query) is tuple:
-                query, values = query
-            else:
-                values = ()
-            self._cursor.execute(query, values)
-        self._connection.commit()
+        """Executes a list of queries in a single transaction against the database.
+
+        If any query fails, the whole transaction is rolled back and the error is re-raised.
+        """
+        try:
+            for query in queries_list:
+                if type(query) is tuple:
+                    query, values = query
+                else:
+                    values = ()
+                self._cursor.execute(query, values)
+            self._connection.commit()
+        except Exception:
+            self._rollback()
+            raise
+
+    def _rollback(self):
+        """Rolls back the current transaction without masking the error that caused it."""
+        try:
+            self._connection.rollback()
+        except Exception:  # e.g. the connection was lost
+            logging.exception("Failed to roll back transaction")
 
     def parse_db_response(self, response: List[Dict[str, Any]]) -> Union[Dict[str, Any], List[Dict[str, Any]]]:
         """

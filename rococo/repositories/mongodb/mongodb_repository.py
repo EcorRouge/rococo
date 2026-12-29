@@ -1,12 +1,28 @@
 import json
 import logging
+from dataclasses import MISSING, fields as dataclass_fields
 from datetime import datetime, timezone, timedelta
+from enum import Enum
 from uuid import UUID
-from typing import Any, Dict, List, Optional, Type, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Type, Tuple
+from bson import ObjectId
 from rococo.data import MongoDBAdapter
 from rococo.messaging import MessageAdapter
 from rococo.repositories import BaseRepository
-from rococo.models.versioned_model import BaseModel, VersionedModel, get_uuid_hex
+from rococo.models.versioned_model import BIG_6_FIELDS, BaseModel, VersionedModel, get_uuid_hex
+
+# Set by the targeted writes themselves, so a caller cannot write them or leave them out of history
+_MANAGED_FIELDS = frozenset(
+    {"_id", "entity_id", "version", "previous_version", "latest", "changed_on", "changed_by_id"})
+
+
+def _to_db_value(value: Any) -> Any:
+    """Convert a top-level value the way save() stores it."""
+    if isinstance(value, UUID):
+        return str(value)
+    if isinstance(value, Enum):
+        return value.value
+    return value
 
 
 class MongoDbRepository(BaseRepository):
@@ -319,6 +335,222 @@ class MongoDbRepository(BaseRepository):
             self._execute_within_context(
                 lambda: self.adapter.insert_many(collection_name, docs)
             )
+
+    # Targeted writes. save() writes the whole document, so it reverts whatever another writer changed
+    # since the instance was read. These write only the named fields, and only while the record is live.
+
+    def update_fields(
+        self,
+        entity_id: str,
+        collection_name: str,
+        fields: Dict[str, Any],
+        exclude_from_history: Iterable[str] = ()
+    ) -> Optional[BaseModel]:
+        """
+        Writes the given fields of a live record as a new version.
+
+        `version`, `previous_version` and `changed_on` are stamped, and `changed_by_id` if the repository
+        has a user. The previous version is kept as save() keeps it: a `latest: False` document in the
+        collection and, if `use_audit_table` is set, a copy in `<collection_name>_audit`.
+
+        The change is atomic and writes made at the same time each get their own history entry. History is
+        written after the change: if that fails, the change stands and an error is logged.
+
+        No model validation runs and no message is sent. MongoDB 4.2 or later is required.
+
+        Args:
+            entity_id (str): The record to update.
+            collection_name (str): The name of the MongoDB collection.
+            fields (Dict[str, Any]): Model field names and their new values. `active: False` soft deletes.
+            exclude_from_history (Iterable[str], optional): Field names left out of the history documents.
+
+        Returns:
+            Optional[BaseModel]: The record after the update, or None (nothing written) if it is deleted
+            or does not exist.
+        """
+        changes = self._writable(fields)
+        if isinstance(exclude_from_history, str):
+            raise TypeError("exclude_from_history must be a collection of field names, not a string")
+        excluded = {self._stored_name(name) for name in exclude_from_history}
+        if excluded & _MANAGED_FIELDS:
+            raise ValueError(f"Cannot exclude from history: {sorted(excluded & _MANAGED_FIELDS)}")
+        changes.update(version=get_uuid_hex(), **self._change_stamp())
+
+        with self.adapter:
+            previous = self.adapter.find_one_and_update(
+                collection_name,
+                self._live_record(entity_id),
+                [
+                    {"$set": {"previous_version": "$version"}},
+                    # $literal: a value such as "$name" is data, not a field path
+                    {"$set": {key: {"$literal": value} for key, value in changes.items()}},
+                ]
+            )
+            if not previous:
+                return None
+            self._write_history(collection_name, previous, excluded)
+
+        return self.model.from_dict(
+            {**previous, **changes, "previous_version": previous.get("version")})
+
+    def update_fields_if_unchanged(
+        self,
+        entity_id: str,
+        collection_name: str,
+        fields: Dict[str, Any],
+        expected: Dict[str, Any]
+    ) -> bool:
+        """
+        Compare-and-set: writes the given fields of a live record, only while the stored values still
+        equal the expected ones. The write is in place: no new version and no history.
+
+        `changed_on` is stamped, and `changed_by_id` if the repository has a user.
+
+        Values are compared exactly, including the key order of nested documents. A field missing from
+        the stored document equals None and the model's default for it, which is what an instance read
+        from that document holds.
+
+        Args:
+            entity_id (str): The record to update.
+            collection_name (str): The name of the MongoDB collection.
+            fields (Dict[str, Any]): Model field names and their new values.
+            expected (Dict[str, Any]): Field names and the values they must still hold.
+
+        Returns:
+            bool: False (nothing written) if a value changed, or the record is deleted or does not exist.
+        """
+        changes = {**self._writable(fields), **self._change_stamp()}
+        if not expected:
+            raise ValueError("expected must name at least one field")
+        conditions = self._live_record(entity_id)
+        conditions["$expr"] = {"$and": [
+            self._still_equals(self._stored_name(name), _to_db_value(value))
+            for name, value in expected.items()
+        ]}
+
+        return self._execute_within_context(
+            lambda: self.adapter.update_one(collection_name, conditions, {"$set": changes})
+        )
+
+    def update_fields_in_place(
+        self,
+        entity_id: str,
+        collection_name: str,
+        fields: Dict[str, Any],
+        pull: Optional[Dict[str, Any]] = None
+    ) -> bool:
+        """
+        System write: writes the given fields of a live record in place, with no new version, no history
+        and no user. `changed_on` and `changed_by_id` keep their values.
+
+        Args:
+            entity_id (str): The record to update.
+            collection_name (str): The name of the MongoDB collection.
+            fields (Dict[str, Any]): Model field names and their new values.
+            pull (Optional[Dict[str, Any]], optional): List field names and the MongoDB `$pull` condition
+                for the elements to remove from each. A field that does not hold a list is left alone.
+                Each removal is a separate atomic write after `fields`.
+
+        Returns:
+            bool: False (nothing written) if the record is deleted or does not exist.
+        """
+        changes = self._writable(fields)
+        removals = {self._stored_name(name): condition for name, condition in (pull or {}).items()}
+        if removals.keys() & _MANAGED_FIELDS:
+            raise ValueError(f"Cannot write fields: {sorted(removals.keys() & _MANAGED_FIELDS)}")
+
+        with self.adapter:
+            live = self._live_record(entity_id)
+            if not self.adapter.update_one(collection_name, live, {"$set": changes}):
+                return False
+            for name, condition in removals.items():
+                self.adapter.update_one(
+                    collection_name,
+                    {**live, name: {"$type": "array"}},
+                    {"$pull": {name: condition}}
+                )
+        return True
+
+    def _live_record(self, entity_id: str) -> Dict[str, Any]:
+        return {"entity_id": entity_id, "latest": True, "active": True}
+
+    def _stored_name(self, name: str) -> str:
+        """
+        Returns the document key of a field (its alias, if it has one). Unknown names are refused unless
+        the model allows extra fields: a misspelt name would otherwise keep a secret in history.
+        """
+        if "." in name or name.startswith("$"):
+            raise ValueError(f"Only top-level field names are supported, got '{name}'")
+        for model_field in dataclass_fields(self.model):
+            alias = None if model_field.name in BIG_6_FIELDS else model_field.metadata.get("alias")
+            if model_field.name != "extra" and name in (model_field.name, alias):
+                return alias or model_field.name
+        is_stored_property = self.save_calculated_fields and isinstance(
+            getattr(self.model, name, None), property)
+        if (name in _MANAGED_FIELDS or name == self.ttl_field or is_stored_property
+                or getattr(self.model, "allow_extra", False)):
+            return name
+        raise ValueError(f"{self.model.__name__} has no field '{name}'")
+
+    def _writable(self, values: Dict[str, Any]) -> Dict[str, Any]:
+        if not self._is_versioned_model():
+            raise TypeError("Targeted writes are only supported for VersionedModel")
+        if not values:
+            raise ValueError("fields must name at least one field")
+        stored = {self._stored_name(name): _to_db_value(value) for name, value in values.items()}
+        if stored.keys() & _MANAGED_FIELDS:
+            raise ValueError(f"Cannot write fields: {sorted(stored.keys() & _MANAGED_FIELDS)}")
+        return stored
+
+    def _still_equals(self, name: str, value: Any) -> Dict[str, Any]:
+        # $expr, as a plain filter {name: value} also matches an array that contains the value
+        equal = {"$eq": [f"${name}", {"$literal": value}]}
+        if value is None or self._is_model_default(name, value):
+            return {"$or": [equal, {"$eq": [{"$type": f"${name}"}, "missing"]}]}
+        return equal
+
+    def _is_model_default(self, name: str, value: Any) -> bool:
+        for model_field in dataclass_fields(self.model):
+            if name not in (model_field.name, model_field.metadata.get("alias")):
+                continue
+            if model_field.default is not MISSING:
+                default = _to_db_value(model_field.default)
+            elif model_field.default_factory is not MISSING:
+                default = _to_db_value(model_field.default_factory())
+            else:
+                return False
+            return type(default) is type(value) and default == value
+        return False
+
+    def _change_stamp(self) -> Dict[str, Any]:
+        stamp = {"changed_on": datetime.now(timezone.utc)}
+        if self.user_id:
+            stamp["changed_by_id"] = _to_db_value(self.user_id)
+        return stamp
+
+    def _write_history(
+        self,
+        collection_name: str,
+        previous: Dict[str, Any],
+        excluded: set
+    ) -> None:
+        """Stores the replaced version in the shape save() leaves. Failures are logged, not raised."""
+        history = {key: value for key, value in previous.items() if key not in excluded}
+        # A new _id, shared by both copies as in save(). The live document keeps its own.
+        history["_id"] = ObjectId()
+        copies = [(collection_name, {**history, "latest": False})]
+        if self.use_audit_table:
+            copies.insert(0, (f"{collection_name}_audit", history))
+
+        for target, document in copies:
+            try:
+                self.adapter.insert_one(target, document)
+            except Exception as error:  # noqa: BLE001 - the update is made, so it did not fail
+                # The error class only: a database error message can repeat the document
+                self.logger.error(
+                    "entity_id=%s was updated but its previous version was not recorded in %s: %s",
+                    previous.get("entity_id"), target, type(error.__cause__ or error).__name__
+                )
 
     def save(
         self,

@@ -457,6 +457,75 @@ class MongoDBAdapter(DbAdapter):
         except errors.PyMongoError as e:
             raise RuntimeError(f"hard_delete failed: {e}") from e
 
+    def find_one_and_update(
+        self,
+        table: str,
+        conditions: Dict[str, Any],
+        update: Union[Dict[str, Any], List[Dict[str, Any]]]
+    ) -> Optional[Dict[str, Any]]:
+        """
+        Atomically update one matching document.
+
+        Args:
+            table (str): The name of the MongoDB collection.
+            conditions (Dict[str, Any]): Filter the document must match to be updated.
+            update: An update document or an update pipeline.
+
+        Returns:
+            Optional[Dict[str, Any]]: The document as it was before the update, or None if nothing matched.
+
+        Raises:
+            RuntimeError: If the operation fails due to a PyMongoError.
+        """
+        try:
+            coll = self._get_collection(table, write=True)
+            return coll.find_one_and_update(conditions, update, session=self._session)
+        except errors.PyMongoError as e:
+            raise RuntimeError(f"find_one_and_update failed: {e}") from e
+
+    def update_one(
+        self,
+        table: str,
+        conditions: Dict[str, Any],
+        update: Dict[str, Any]
+    ) -> bool:
+        """
+        Update one matching document in place.
+
+        Args:
+            table (str): The name of the MongoDB collection.
+            conditions (Dict[str, Any]): Filter the document must match to be updated.
+            update (Dict[str, Any]): An update document.
+
+        Returns:
+            bool: True if a document matched the conditions.
+
+        Raises:
+            RuntimeError: If the operation fails due to a PyMongoError.
+        """
+        try:
+            coll = self._get_collection(table, write=True)
+            return coll.update_one(conditions, update, session=self._session).matched_count > 0
+        except errors.PyMongoError as e:
+            raise RuntimeError(f"update_one failed: {e}") from e
+
+    def insert_one(self, table: str, document: Dict[str, Any]) -> None:
+        """
+        Insert a single document as it is.
+
+        Args:
+            table (str): The name of the MongoDB collection.
+            document (Dict[str, Any]): The document to insert.
+
+        Raises:
+            RuntimeError: If the operation fails due to a PyMongoError.
+        """
+        try:
+            coll = self._get_collection(table, write=True)
+            coll.insert_one(dict(document), session=self._session)
+        except errors.PyMongoError as e:
+            raise RuntimeError(f"insert_one failed: {e}") from e
+
     def insert_many(
         self,
         table: str,

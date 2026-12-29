@@ -8,7 +8,7 @@ import unittest
 from datetime import datetime, timezone, timedelta
 from unittest.mock import MagicMock
 from rococo.repositories.mongodb.mongodb_repository import MongoDbRepository
-from rococo.models import VersionedModel
+from rococo.models import BaseModel, VersionedModel
 
 
 class TestVersionedModel(VersionedModel):
@@ -903,6 +903,38 @@ class MongoDbRepositoryTestCase(unittest.TestCase):
         # Verify that the datetime values are correct
         self.assertEqual(loaded_instance.created_at, original_created)
         self.assertEqual(loaded_instance.updated_at, original_updated)
+
+
+class TargetedWriteArgumentsTestCase(unittest.TestCase):
+    def setUp(self):
+        self.db_adapter_mock = MagicMock()
+        self.repository = MongoDbRepository(
+            self.db_adapter_mock, TestVersionedModel, MagicMock(), "test_queue")
+
+    def test_refuses_bad_arguments_before_writing(self):
+        repository = self.repository
+        calls = [
+            (ValueError, lambda: repository.update_fields("id", "c", {})),
+            (ValueError, lambda: repository.update_fields("id", "c", {"version": "v"})),
+            (ValueError, lambda: repository.update_fields("id", "c", {"unknown": 1})),
+            (ValueError, lambda: repository.update_fields("id", "c", {"active.nested": 1})),
+            (ValueError, lambda: repository.update_fields(
+                "id", "c", {"active": False}, exclude_from_history=["unknown"])),
+            (TypeError, lambda: repository.update_fields(
+                "id", "c", {"active": False}, exclude_from_history="active")),
+            (ValueError, lambda: repository.update_fields_if_unchanged("id", "c", {"active": False}, {})),
+            (ValueError, lambda: repository.update_fields_in_place(
+                "id", "c", {"active": False}, pull={"version": 1})),
+        ]
+        for error, call in calls:
+            with self.assertRaises(error):
+                call()
+        self.assertEqual(self.db_adapter_mock.method_calls, [])
+
+    def test_refuses_non_versioned_models(self):
+        repository = MongoDbRepository(self.db_adapter_mock, BaseModel, MagicMock(), "test_queue")
+        with self.assertRaises(TypeError):
+            repository.update_fields_in_place("id", "c", {"entity_id": 1})
 
 
 if __name__ == '__main__':

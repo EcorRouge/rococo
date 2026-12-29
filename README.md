@@ -44,6 +44,7 @@ _Anything worth doing is worth doing well.  Anything worth doing twice is worth 
   - [How to use the adapter and base Repository in another projects](#how-to-use-the-adapter-and-base-repository-in-another-projects)
   - [Repository Configuration Options](#repository-configuration-options)
     - [Auditing Control](#auditing-control)
+    - [Partial and Conditional Updates (MongoDB)](#partial-and-conditional-updates-mongodb)
     - [TTL (Time To Live) Fields for MongoDB](#ttl-time-to-live-fields-for-mongodb)
     - [Calculated Fields Control](#calculated-fields-control)
   - [RepositoryFactory](#repositoryfactory)
@@ -1773,6 +1774,40 @@ repository.use_audit_table = False
 # When saving, previous versions won't be moved to audit tables
 repository.save(my_model_instance)
 ```
+
+#### Partial and Conditional Updates (MongoDB)
+
+`save()` writes the whole document, so it reverts whatever another writer changed since the instance was read. `MongoDbRepository` also has three targeted writes for versioned models. Each writes only the named fields, and nothing if the record is deleted.
+
+| Method | New version and history | `changed_on` / `changed_by_id` |
+| --- | --- | --- |
+| `update_fields` | yes | stamped (`changed_by_id` if the repository has a user) |
+| `update_fields_if_unchanged` | no | stamped (same rule) |
+| `update_fields_in_place` | no | left as they are |
+
+```python
+# New version. The previous one is kept, here without the secret field.
+updated = repository.update_fields(
+    entity_id, "webhooks", {"name": "New name"}, exclude_from_history=["secret"])
+if updated is None:
+    ...  # deleted or unknown
+
+# Compare-and-set: write only if nobody changed these values since they were read.
+if not repository.update_fields_if_unchanged(
+        entity_id, "webhooks", {"url": new_url}, expected={"url": loaded.url}):
+    ...  # conflict (or deleted)
+
+# System write without a user. `pull` removes list elements atomically.
+repository.update_fields_in_place(
+    entity_id, "webhooks", {"last_run": now}, pull={"filters": {"kind": "date"}})
+```
+
+- History has the same shape as after `save()`: a `latest: False` document in the collection and, if `use_audit_table` is set, a copy in `<collection>_audit`.
+- History is written after the update. If that fails, the update stands and an error is logged with the `entity_id` and error class only.
+- `exclude_from_history` applies to that call only. `save()` and `delete()` copy every field, and versions written earlier keep theirs. To soft delete without copying a field, use `update_fields(entity_id, collection, {"active": False, "secret": None}, exclude_from_history=["secret"])`.
+- These methods run no model validation, send no message, do not recompute calculated properties and do not add the TTL field (pass it in `fields` if needed).
+- A later `save()` of an instance read before a targeted write still overwrites it.
+- Field names are checked against the model and must be top-level. MongoDB 4.2 or later is required.
 
 #### TTL (Time To Live) Fields for MongoDB
 
